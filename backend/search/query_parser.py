@@ -37,7 +37,7 @@ CLASS_SYNONYMS = {
         "person", "people", "pedestrian", "man", "woman", "human",
         "girl", "boy", "lady", "child", "kid", "female", "male",
         "guard", "watchman", "visitor", "intruder", "stranger",
-        "suspect", "suspicious person",
+        "suspect", "suspicious person", "customer", "customers", "shopper", "shoppers", "buyer", "patron",
     ],
     # These names match the COCO labels emitted by the YOLO model.  Keep
     # carried-object phrases out of this filter; they are person attributes.
@@ -103,9 +103,9 @@ ZONE_SYNONYMS = {
 # Carried-item / accessory phrases → visual attribute tag
 # These map to the tags injected by the co-location tagger in detect.py
 CARRIED_ITEM_PATTERNS: list[tuple[re.Pattern, str]] = [
-    (re.compile(r"\b(?:holding|using|with|checking|scrolling|looking\s+at)\s+(?:a\s+|an\s+|the\s+|their\s+)?(?:cell\s*)?(?:phone|mobile|smartphone)\b", re.I), "holding_phone"),
+    (re.compile(r"\b(?:holding|using|with|checking|scrolling|looking\s+at|picked\s+up|picking\s+up|took|grabbed)\s+(?:a\s+|an\s+|the\s+|their\s+)?(?:cell\s*)?(?:phone|mobile|smartphone)\b", re.I), "holding_phone"),
     (re.compile(r"\b(?:on\s+(?:the|their|a)?\s*(?:cell\s*)?phone|texting)\b", re.I), "holding_phone"),
-    (re.compile(r"\b(?:holding|carrying|with)\s+(?:a\s+|an\s+|the\s+)?(?:handbag|bag|purse|clutch)\b", re.I), "holding_bag"),
+    (re.compile(r"\b(?:holding|carrying|with|picked\s+up|picking\s+up|took|grabbed)\s+(?:a\s+|an\s+|the\s+)?(?:handbag|bag|purse|clutch|basket)\b", re.I), "holding_bag"),
     (re.compile(r"\b(?:wearing|carrying|with)\s+(?:a\s+|an\s+|the\s+)?(?:backpack|rucksack|knapsack|bagpack)\b", re.I), "wearing_backpack"),
     (re.compile(r"\b(?:wearing|with)\s+(?:a\s+|an\s+|the\s+)?helmet\b", re.I), "wearing_helmet"),
 ]
@@ -338,7 +338,7 @@ class NLQueryParser:
             term in text_lower
             and re.search(
                 rf"\b(?:holding|carrying|wearing|with|using|checking|scrolling|"
-                rf"looking\s+at|on)\b.{{0,20}}\b{re.escape(term)}\b",
+                rf"looking\s+at|on|picked\s+up|picking\s+up|took|grabbed)\b.{{0,20}}\b{re.escape(term)}\b",
                 text_lower,
             )
             for term in carried_object_terms

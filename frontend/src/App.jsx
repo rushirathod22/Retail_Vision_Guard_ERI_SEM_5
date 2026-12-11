@@ -12,7 +12,7 @@ import { GeminiKeyModal } from './components/GeminiKeyModal';
 
 export function App() {
 const [currentScreen, setCurrentScreen] = useState(1);
-const [queryText, setQueryText] = useState('Find the customer wearing a red shirt who picked up a mobile phone near Electronics and moved toward the exit.');
+const [queryText, setQueryText] = useState('');
 const [videosList, setVideosList] = useState([]);
 const [selectedVideoId, setSelectedVideoId] = useState('all');
 const [selectedTimeFilter, setSelectedTimeFilter] = useState('Today');
@@ -42,6 +42,15 @@ const [uploadStatus, setUploadStatus] = useState(null); // null | 'uploading' | 
 const [uploadProgressMsg, setUploadProgressMsg] = useState('');
 const [uploadProgressPct, setUploadProgressPct] = useState(0);   // 0-100
 const [uploadProgressDetails, setUploadProgressDetails] = useState(''); // e.g. "Frame 120/500 • 3 detections"
+
+// YouTube Gemini Search State (Option 2: Direct URL Timestamp Search)
+const [searchMode, setSearchMode] = useState('local'); // 'local' | 'youtube'
+const [youtubeUrl, setYoutubeUrl] = useState('');
+const [ytSearching, setYtSearching] = useState(false);
+const [ytSearched, setYtSearched] = useState(false);
+const [ytError, setYtError] = useState(null);
+const [ytResults, setYtResults] = useState([]);
+const [activeYtEmbed, setActiveYtEmbed] = useState(null);
 const sseRef = useRef(null);
   const pollTimerRef = useRef(null); // SSE EventSource reference for cleanup
 const searchInputRef = useRef(null); // auto-focus after upload
@@ -349,6 +358,85 @@ window.speechSynthesis.speak(utterance);
     }
   };
 
+// Handle YouTube Gemini Timestamp Search (Option 2)
+const handleYouTubeSearch = async () => {
+if (!youtubeUrl.trim() || !queryText.trim() || ytSearching) return;
+setYtSearching(true);
+setYtSearched(false);
+setYtError(null);
+setYtResults([]);
+setActiveYtEmbed(null);
+try {
+const res = await fetch(apiUrl('/api/v1/search/youtube'), {
+method: 'POST',
+headers: { 'Content-Type': 'application/json' },
+body: JSON.stringify({ youtube_url: youtubeUrl.trim(), query: queryText.trim() }),
+});
+const data = await res.json();
+if (!res.ok) {
+throw new Error(data.detail || `YouTube search failed (${res.status})`);
+}
+const list = data.results || [];
+setYtResults(list);
+setYtSearched(true);
+if (list.length > 0) {
+setActiveYtEmbed(list[0].embed_url);
+}
+} catch (err) {
+setYtError(err.message || 'YouTube search failed');
+} finally {
+setYtSearching(false);
+}
+};
+
+// Handle Deep Gemini Semantic Search on a Local Uploaded Video
+const handleLocalGeminiSearch = async () => {
+if (!queryText.trim() || ytSearching) return;
+const targetVid =
+selectedVideoId && selectedVideoId !== 'all'
+? selectedVideoId
+: videosList.find((v) => v.status === 'COMPLETED')?.id;
+if (!targetVid) {
+setYtError('No completed local video found. Please upload a video first.');
+return;
+}
+setYtSearching(true);
+setYtError(null);
+setCurrentScreen(2);
+setAiSpeechText('Running Gemini full-video semantic timestamp analysis on your local footage...');
+setExtractedConcepts(['GEMINI FULL-VIDEO', 'ACTION TIMESTAMPS', 'YOLO OVERLAY']);
+try {
+const res = await fetch(apiUrl(`/api/v1/search/video/${targetVid}`), {
+method: 'POST',
+headers: { 'Content-Type': 'application/json' },
+body: JSON.stringify({ query: queryText.trim() }),
+});
+const data = await res.json();
+if (!res.ok) {
+throw new Error(data.detail || `Gemini video search failed (${res.status})`);
+}
+const list = data.results || [];
+if (list.length > 0) {
+setSearchResultsList(list);
+setCurrentResultIdx(0);
+setActiveSearchResult(list[0]);
+setSelectedVideoId(targetVid);
+setActiveVideoName(list[0].video_filename);
+setAiSpeechText(`Found ${list.length} exact timestamp match${list.length > 1 ? 'es' : ''} via Gemini.`);
+setIsSearching(true);
+setTimeout(() => setCurrentScreen(3), 1200);
+} else {
+setCurrentScreen(1);
+setYtError(`0 matching timestamps found for "${queryText.trim()}" in this local video.`);
+}
+} catch (err) {
+setCurrentScreen(1);
+setYtError(err.message || 'Gemini local video search failed');
+} finally {
+setYtSearching(false);
+}
+};
+
 // Trigger natural language search flow (Screen 1 -> Screen 2 -> Screen 3 -> Screen 4)
 const handlePerformSearch = async (promptToSearch) => {
 const prompt = promptToSearch || queryText;
@@ -587,10 +675,20 @@ onChange={handleFileUpload}
               </nav>
 
 <div className="sidebar-case-card">
-<div className="mono case-label">ACTIVE CASE</div>
-<div className="case-title">INV-0247</div>
-<div className="case-meta">Possible product interaction</div>
-<div className="case-tag">Evidence found</div>
+<div className="mono case-label">ACTIVE FOOTAGE</div>
+<div className="case-title" style={{ whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+{selectedVideo ? selectedVideo.filename : 'All Cameras'}
+</div>
+<div className="case-meta">
+{videosList.filter((v) => v.status === 'COMPLETED').length} indexed video{videosList.filter((v) => v.status === 'COMPLETED').length === 1 ? '' : 's'}
+</div>
+<div className="case-tag">
+{searchResultsList.length > 0
+? `${searchResultsList.length} matches loaded`
+: ytResults.length > 0
+? `${ytResults.length} YouTube matches`
+: 'Ready to investigate'}
+</div>
 </div>
 </aside>
 
@@ -602,7 +700,43 @@ onChange={handleFileUpload}
 <div className="mono retail-eyebrow">INVESTIGATION WORKSPACE</div>
 <h1 className="ask-hero-heading">What are you looking for?</h1>
 </div>
+<div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+<button
+type="button"
+className="mono"
+onClick={() => setSearchMode('local')}
+style={{
+padding: '6px 12px',
+borderRadius: '8px',
+fontSize: '11px',
+fontWeight: 700,
+cursor: 'pointer',
+border: `1px solid ${searchMode === 'local' ? 'rgba(6, 182, 212, 0.7)' : 'rgba(255,255,255,0.12)'}`,
+background: searchMode === 'local' ? 'rgba(6, 182, 212, 0.18)' : 'rgba(15, 23, 42, 0.6)',
+color: searchMode === 'local' ? '#22d3ee' : '#94a3b8',
+}}
+>
+LOCAL CCTV
+</button>
+<button
+type="button"
+className="mono"
+onClick={() => setSearchMode('youtube')}
+style={{
+padding: '6px 12px',
+borderRadius: '8px',
+fontSize: '11px',
+fontWeight: 700,
+cursor: 'pointer',
+border: `1px solid ${searchMode === 'youtube' ? 'rgba(239, 68, 68, 0.7)' : 'rgba(255,255,255,0.12)'}`,
+background: searchMode === 'youtube' ? 'rgba(239, 68, 68, 0.18)' : 'rgba(15, 23, 42, 0.6)',
+color: searchMode === 'youtube' ? '#fca5a5' : '#94a3b8',
+}}
+>
+YOUTUBE (GEMINI)
+</button>
 <div className="status-chip mono">Store 01 • Live</div>
+</div>
 </div>
 
 {uploadStatus && (
@@ -633,6 +767,94 @@ onChange={handleFileUpload}
 </div>
 )}
 
+{searchMode === 'youtube' ? (
+<div style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
+<div className="conversational-input-card" style={{ flexWrap: 'wrap', gap: '10px' }}>
+<input
+type="url"
+className="conversational-text-input"
+style={{ minWidth: '240px', flex: '1 1 260px' }}
+placeholder="Paste YouTube URL (e.g. https://www.youtube.com/watch?v=...)"
+value={youtubeUrl}
+onChange={(e) => setYoutubeUrl(e.target.value)}
+/>
+<input
+ref={searchInputRef}
+type="text"
+className="conversational-text-input"
+style={{ minWidth: '240px', flex: '1 1 260px' }}
+placeholder="What moment are you searching for in this YouTube video?"
+value={queryText}
+onChange={(e) => setQueryText(e.target.value)}
+onKeyDown={(e) => e.key === 'Enter' && handleYouTubeSearch()}
+/>
+<button
+className="ask-submit-btn"
+onClick={handleYouTubeSearch}
+disabled={ytSearching || !youtubeUrl.trim() || !queryText.trim()}
+>
+{ytSearching ? <Loader2 size={16} className="spin-icon" /> : <Sparkles size={16} />}
+<span>{ytSearching ? 'ANALYZING...' : 'SEARCH YOUTUBE'}</span>
+</button>
+</div>
+
+{ytError && (
+<div className="upload-status-toast error" style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+<AlertCircle size={16} className="text-red" />
+<span className="mono">{ytError}</span>
+</div>
+)}
+
+{!ytSearching && ytSearched && !ytError && ytResults.length === 0 && (
+<div className="upload-status-toast" style={{ display: 'flex', alignItems: 'center', gap: '8px', borderColor: 'rgba(148, 163, 184, 0.35)' }}>
+<AlertCircle size={16} style={{ color: '#94a3b8' }} />
+<span className="mono">0 matching timestamps found for &quot;{queryText}&quot; in this YouTube video.</span>
+</div>
+)}
+
+{activeYtEmbed && (
+<div style={{ borderRadius: '12px', overflow: 'hidden', border: '1px solid rgba(56, 189, 248, 0.3)', background: '#020617' }}>
+<iframe
+width="100%"
+height="315"
+src={activeYtEmbed}
+title="YouTube Matched Timestamp Player"
+allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+allowFullScreen
+style={{ border: 'none', display: 'block' }}
+/>
+</div>
+)}
+
+{ytResults.length > 0 && (
+<div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+<div className="suggestions-label mono">MATCHED YOUTUBE TIMESTAMPS ({ytResults.length})</div>
+{ytResults.map((item) => (
+<button
+key={item.id}
+type="button"
+onClick={() => setActiveYtEmbed(item.embed_url)}
+className="suggestion-pill"
+style={{
+width: '100%',
+justifyContent: 'space-between',
+padding: '10px 14px',
+borderColor: activeYtEmbed === item.embed_url ? 'rgba(6, 182, 212, 0.7)' : undefined,
+}}
+>
+<span style={{ fontWeight: 600 }}>
+[{Math.floor(item.start_time_sec / 60).toString().padStart(2, '0')}:{Math.floor(item.start_time_sec % 60).toString().padStart(2, '0')} – {Math.floor(item.end_time_sec / 60).toString().padStart(2, '0')}:{Math.floor(item.end_time_sec % 60).toString().padStart(2, '0')}] {item.label}
+</span>
+<span className="mono" style={{ fontSize: '11px', color: '#38bdf8' }}>
+{item.description} • {Math.round((item.confidence || 0) * 100)}%
+</span>
+</button>
+))}
+</div>
+)}
+</div>
+) : (
+<>
 <div className="conversational-input-card">
 <button className={`mic-trigger-btn ${isListening ? 'listening' : ''}`} onClick={startVoiceInput} title="Voice input (Speak naturally)">
 {isListening ? <MicOff size={20} className="pulse-icon" /> : <Mic size={20} />}
@@ -689,15 +911,33 @@ title="Choose a previously processed CCTV video to search in"
 <Sparkles size={16} />
 <span>INVESTIGATE</span>
 </button>
+<button
+type="button"
+className="ask-submit-btn"
+onClick={handleLocalGeminiSearch}
+disabled={ytSearching || !queryText.trim()}
+title="Run Gemini full-video semantic timestamp search on the selected local video"
+style={{ background: 'linear-gradient(135deg, #7c3aed, #2563eb)' }}
+>
+{ytSearching ? <Loader2 size={15} className="spin-icon" /> : <Sparkles size={15} />}
+<span>{ytSearching ? 'ANALYZING...' : 'GEMINI VIDEO'}</span>
+</button>
 </div>
 </div>
+{ytError && searchMode === 'local' && (
+<div className="upload-status-toast error" style={{ display: 'flex', alignItems: 'center', gap: '8px', marginTop: '8px' }}>
+<AlertCircle size={16} className="text-red" />
+<span className="mono">{ytError}</span>
+</div>
+)}
 
+{queryText.trim() && (
 <div className="query-helper-row">
-<div className="helper-tag mono">PERSON • red shirt</div>
-<div className="helper-tag mono">OBJECT • mobile phone</div>
-<div className="helper-tag mono">LOCATION • Electronics</div>
-<div className="helper-tag mono">MOVEMENT • toward exit</div>
+{extractConceptsFromPrompt(queryText).map((tag, i) => (
+<div key={i} className="helper-tag mono">{tag}</div>
+))}
 </div>
+)}
 
 <div className="conversation-suggestions-wrapper">
 <div className="suggestions-label mono">EXAMPLE INVESTIGATIONS</div>
@@ -710,6 +950,8 @@ title="Choose a previously processed CCTV video to search in"
 ))}
 </div>
 </div>
+</>
+)}
 </div>
 )}
 
@@ -750,45 +992,116 @@ title="Choose a previously processed CCTV video to search in"
 <aside className="investigation-right-panel">
 <div className="right-panel-card summary-card">
 <div className="mono panel-label">QUERY</div>
-<div className="query-summary">{queryText}</div>
+<div className="query-summary">
+{queryText.trim() || 'Enter a natural-language query or pick an example below.'}
+</div>
 </div>
 
 <div className="right-panel-card match-card">
-<div className="mono panel-label">MATCH</div>
+<div className="mono panel-label">MATCH STATUS</div>
 <div className="match-score-row">
-<span className="match-score">91%</span>
-<span className="match-state">Evidence found</span>
+{searchMode === 'youtube' && ytResults.length > 0 ? (
+<>
+<span className="match-score">{Math.round((ytResults[0].confidence || 0.85) * 100)}%</span>
+<span className="match-state">{ytResults.length} YouTube match{ytResults.length > 1 ? 'es' : ''}</span>
+</>
+) : activeSearchResult && !activeSearchResult.is_no_match && activeSearchResult.event_type !== 'CCTV_STREAM' ? (
+<>
+<span className="match-score">
+{activeSearchResult.confidence ? `${Math.round(activeSearchResult.confidence * 100)}%` : '—'}
+</span>
+<span className="match-state">{activeSearchResult.event_type}</span>
+</>
+) : (
+<>
+<span className="match-score">—</span>
+<span className="match-state">{activeSearchResult?.is_no_match ? 'No match found' : 'Ready to search'}</span>
+</>
+)}
 </div>
 </div>
 
 <div className="right-panel-card">
-<div className="mono panel-label">WHY THIS MATCHED</div>
+<div className="mono panel-label">MATCHED ATTRIBUTES</div>
 <div className="match-breakdown-list">
-<div className="match-breakdown-item"><span className="match-breakdown-check"><Check size={11} strokeWidth={3} /></span> Red shirt</div>
-<div className="match-breakdown-item"><span className="match-breakdown-check"><Check size={11} strokeWidth={3} /></span> Mobile phone</div>
-<div className="match-breakdown-item"><span className="match-breakdown-check"><Check size={11} strokeWidth={3} /></span> Electronics zone</div>
-<div className="match-breakdown-item"><span className="match-breakdown-check"><Check size={11} strokeWidth={3} /></span> Product interaction</div>
-<div className="match-breakdown-item"><span className="match-breakdown-check"><Check size={11} strokeWidth={3} /></span> Movement toward exit</div>
+{(() => {
+const attrs =
+activeSearchResult?.matched_attrs?.length > 0
+? activeSearchResult.matched_attrs
+: activeSearchResult?.visual_attributes?.slice(0, 5) ||
+(queryText.trim() ? extractConceptsFromPrompt(queryText) : []);
+if (attrs.length === 0) {
+return <div className="person-meta">Attributes will appear once a query or match is active.</div>;
+}
+return attrs.map((attr, i) => (
+<div key={i} className="match-breakdown-item">
+<span className="match-breakdown-check"><Check size={11} strokeWidth={3} /></span>
+<span>{attr}</span>
+</div>
+));
+})()}
 </div>
 </div>
 
 <div className="right-panel-card">
-<div className="mono panel-label">PERSON</div>
+<div className="mono panel-label">ACTIVE TARGET</div>
 <div className="person-record">
-<div className="person-id">P07</div>
-<div className="person-meta">First seen 18:13:52</div>
-<div className="person-meta">Last seen 18:15:41</div>
-<div className="person-journey-path mono">Entrance → Electronics → Exit</div>
+{activeSearchResult && activeSearchResult.track_id != null ? (
+<>
+<div className="person-id">
+{(activeSearchResult.class_name || 'TRACK').toUpperCase()} #{activeSearchResult.track_id}
+</div>
+<div className="person-meta">
+Window: {Math.floor((activeSearchResult.start_time_sec || 0) / 60).toString().padStart(2, '0')}:{Math.floor((activeSearchResult.start_time_sec || 0) % 60).toString().padStart(2, '0')} – {Math.floor((activeSearchResult.end_time_sec || 0) / 60).toString().padStart(2, '0')}:{Math.floor((activeSearchResult.end_time_sec || 0) % 60).toString().padStart(2, '0')}
+</div>
+<div className="person-journey-path mono" style={{ wordBreak: 'break-word' }}>
+{activeSearchResult.video_filename || selectedVideo?.filename}
+</div>
+</>
+) : (
+<div className="person-meta">
+{selectedVideo ? `Source: ${selectedVideo.filename}` : 'No target selected yet.'}
+</div>
+)}
 </div>
 </div>
 
 <div className="right-panel-card timeline-mini">
-<div className="mono panel-label">EVENT TIMELINE</div>
+<div className="mono panel-label">DETECTED TIMELINE</div>
 <div className="mini-timeline">
-<div><span>18:13:52</span> Entered Electronics</div>
-<div><span>18:14:22</span> Approached mobile section</div>
-<div><span>18:14:35</span> Product interaction</div>
-<div><span>18:15:03</span> Moved toward exit</div>
+{searchMode === 'youtube' && ytResults.length > 0 ? (
+ytResults.slice(0, 4).map((item) => (
+<div
+key={item.id}
+style={{ cursor: 'pointer' }}
+onClick={() => setActiveYtEmbed(item.embed_url)}
+>
+<span>
+{Math.floor(item.start_time_sec / 60).toString().padStart(2, '0')}:{Math.floor(item.start_time_sec % 60).toString().padStart(2, '0')}
+</span>{' '}
+{item.label}
+</div>
+))
+) : searchResultsList.length > 0 ? (
+searchResultsList.slice(0, 4).map((ev, idx) => (
+<div
+key={ev.event_id || idx}
+style={{ cursor: 'pointer' }}
+onClick={() => {
+setActiveSearchResult(ev);
+setCurrentResultIdx(idx);
+setCurrentScreen(4);
+}}
+>
+<span>
+{Math.floor((ev.start_time_sec || 0) / 60).toString().padStart(2, '0')}:{Math.floor((ev.start_time_sec || 0) % 60).toString().padStart(2, '0')}
+</span>{' '}
+{ev.event_type} (#{ev.track_id})
+</div>
+))
+) : (
+<div className="person-meta">No events loaded yet.</div>
+)}
 </div>
 </div>
 </aside>

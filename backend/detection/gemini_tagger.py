@@ -139,7 +139,7 @@ class GeminiVisionTagger:
     def __init__(
         self,
         api_key: Optional[str] = None,
-        model: str = "gemini-1.5-flash",
+        model: str = "gemini-3.6-flash",
         max_size_bytes: int = 180_000,
         cache_size: int = 512,
     ) -> None:
@@ -150,7 +150,7 @@ class GeminiVisionTagger:
         self._cache_size = cache_size
         self._lock = threading.Lock()
         self._client = None  # lazy-initialised
-        self._fallback_models = ["gemini-1.5-flash", "gemini-2.0-flash", "gemini-1.5-pro"]
+        self._fallback_models = ["gemini-3.6-flash", "gemini-3.5-flash-lite", "gemini-3.5-flash"]
         self._rate_limited_until = 0.0
 
         if self._key and _GENAI_AVAILABLE:

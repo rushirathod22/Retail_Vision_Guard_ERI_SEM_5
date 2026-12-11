@@ -89,17 +89,24 @@ class HybridRetriever:
         parsed = self.parser.parse(query_text)
         query_vector = self.embedder.embed_text(query_text)
 
-        db_query = (
+        base_query = (
             db.query(EventRecord, VideoRecord)
             .join(VideoRecord, EventRecord.video_id == VideoRecord.id)
         )
         if video_id:
-            db_query = db_query.filter(EventRecord.video_id == video_id)
+            base_query = base_query.filter(EventRecord.video_id == video_id)
 
         # ── Relational Filters ────────────────────────────────────────────────
         if parsed.target_classes:
-            db_query = db_query.filter(EventRecord.class_name.in_(parsed.target_classes))
+            base_query = base_query.filter(EventRecord.class_name.in_(parsed.target_classes))
 
+        # Relative time (seconds from video start)
+        if parsed.time_start_sec is not None:
+            base_query = base_query.filter(EventRecord.end_time_sec >= parsed.time_start_sec)
+        if parsed.time_end_sec is not None:
+            base_query = base_query.filter(EventRecord.start_time_sec <= parsed.time_end_sec)
+
+        db_query = base_query
         if parsed.event_types:
             allowed_events = list(parsed.event_types)
             if parsed.target_classes or parsed.visual_attributes or parsed.clothing_colors or parsed.movement_tags:
@@ -107,13 +114,12 @@ class HybridRetriever:
                     allowed_events.append("OBJECT_TRACKED")
             db_query = db_query.filter(EventRecord.event_type.in_(allowed_events))
 
-        # Relative time (seconds from video start)
-        if parsed.time_start_sec is not None:
-            db_query = db_query.filter(EventRecord.end_time_sec >= parsed.time_start_sec)
-        if parsed.time_end_sec is not None:
-            db_query = db_query.filter(EventRecord.start_time_sec <= parsed.time_end_sec)
-
         records = db_query.all()
+
+        # Fallback: if an event-type filter (e.g. SHOPLIFTING) yielded 0 rows,
+        # search all events for the filtered video/classes so CLIP & keywords can rank matches.
+        if not records and parsed.event_types:
+            records = base_query.all()
 
         # ── Cache track embeddings, trajectories, visual attrs ────────────────
         track_ids = [event.track_id for event, _ in records]
@@ -222,16 +228,15 @@ class HybridRetriever:
             matched_attrs_set: set[str] = set()
 
             # ── Carried-item tags (holding_phone / holding_bag / wearing_backpack) ─────
-            # Soft fallback: boost if tag matches; if tag is missing but visual similarity or class matches, keep candidate!
             if parsed.visual_attributes:
                 queried_hard = HARD_FILTER_ATTRS.intersection(parsed.visual_attributes)
                 if queried_hard:
                     if queried_hard.issubset(event_attrs):
-                        score += 2.0
+                        score += 3.0
                         matched_attrs_set.update(queried_hard)
-                    elif similarity > 0.18 or (parsed.target_classes and event.class_name in parsed.target_classes):
-                        # Candidate visual embedding or class matches — give soft boost instead of dropping
-                        score += 0.5
+                    elif similarity > 0.28:
+                        # Strong CLIP visual match even if YOLO missed the small accessory
+                        score += 0.2
                     else:
                         continue
 
@@ -270,8 +275,10 @@ class HybridRetriever:
                 exact_tag = f"in_group_of_{parsed.min_group_size}"
                 if exact_tag in event_attrs:
                     score += 2.0
+                    matched_attrs_set.add(exact_tag)
                 elif "moving_with_others" in event_attrs:
                     score += 1.0
+                    matched_attrs_set.add("moving_with_others")
 
             # ── Movement direction scoring ───────────────────────────────────────────────────
             # "going toward stair" / "toward exit" → boost tracks matching direction tags or trajectory
@@ -279,6 +286,7 @@ class HybridRetriever:
                 matched_dirs = set(parsed.movement_tags).intersection(event_attrs)
                 if matched_dirs:
                     score += 1.5 * len(matched_dirs)  # big boost per matched direction
+                    matched_attrs_set.update(matched_dirs)
                 elif traj and len(traj) >= 2:
                     p_start = traj[0]
                     p_end = traj[-1]
@@ -288,14 +296,19 @@ class HybridRetriever:
                     # toward_exit: track moves downward/rightward or ends in lower retail checkout area
                     if "toward_exit" in parsed.movement_tags and (dy > 25 or end_y > 450 or "going_down" in event_attrs or "going_right" in event_attrs):
                         score += 1.5
+                        matched_attrs_set.add("toward_exit")
                     elif "going_down" in parsed.movement_tags and dy > 20:
                         score += 1.2
+                        matched_attrs_set.add("going_down")
                     elif "going_up" in parsed.movement_tags and dy < -20:
                         score += 1.2
+                        matched_attrs_set.add("going_up")
                     elif "going_right" in parsed.movement_tags and dx > 20:
                         score += 1.2
+                        matched_attrs_set.add("going_right")
                     elif "going_left" in parsed.movement_tags and dx < -20:
                         score += 1.2
+                        matched_attrs_set.add("going_left")
                 # Stationary tracks are penalised when motion is queried
                 if "stationary" in event_attrs and parsed.movement_tags:
                     score -= 0.8
@@ -351,6 +364,15 @@ class HybridRetriever:
                 )
             )
 
-        # Return top 25 results — enough for investigation without flooding the canvas
+        # Return top 25 unique (video_id, track_id) results so one person isn't repeated 4x
         results.sort(key=lambda x: x.score, reverse=True)
-        return results[:25]
+        deduped: list[SearchResult] = []
+        seen_tracks: set[tuple[str, int]] = set()
+        for r in results:
+            key = (r.video_id, r.track_id)
+            if key not in seen_tracks:
+                seen_tracks.add(key)
+                deduped.append(r)
+                if len(deduped) >= 25:
+                    break
+        return deduped

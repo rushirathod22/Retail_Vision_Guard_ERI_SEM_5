@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import os
+import re
 import uuid
 import json
 import time
+import asyncio
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional, List, Dict, Any
@@ -34,6 +36,8 @@ AGENT_UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
 # In-memory cache for active calls and audit logs
 ACTIVE_CALLS: Dict[str, Dict[str, Any]] = {}
 INCIDENT_CACHE: Dict[str, Dict[str, Any]] = {}
+TWILIO_CALL_HISTORY: Dict[str, List[Dict[str, str]]] = {}
+VIDEO_TELEMETRY_CACHE: Dict[str, Dict[str, Any]] = {}
 
 DEFAULT_MANAGER_PHONE = "+91 9545696585"
 
@@ -60,6 +64,16 @@ class TelephonyConfigRequest(BaseModel):
     exotel_key: Optional[str] = None
     exotel_token: Optional[str] = None
     manager_phone: Optional[str] = DEFAULT_MANAGER_PHONE
+
+def _get_gemini_keys() -> List[str]:
+    """Return ordered list of configured Gemini API keys (primary first, then fallback)."""
+    keys: List[str] = []
+    for env_name in ("GEMINI_API_KEY", "GEMINI_API_KEY_FALLBACK"):
+        val = (os.getenv(env_name) or "").strip()
+        if val and val not in keys:
+            keys.append(val)
+    return keys
+
 
 def extract_video_summary_and_telemetry(
     video_path: Path,
@@ -172,42 +186,84 @@ def extract_video_summary_and_telemetry(
             print(f"[DB Track Check Notice] {e}")
 
     other_people = (
-        f"There are {total_persons} people detected in total: Track #{suspect_track_id} in Aisle 4, "
-        f"and {total_persons - 1} other customer(s) observing merchandise near the adjacent checkout."
+        f"There are {total_persons} people detected in {filename}."
         if total_persons > 1 else
-        f"Only 1 person was detected in the video frame: Suspect Track #{suspect_track_id} alone in Aisle 4."
+        f"Only 1 person was detected in {filename} (Track #{suspect_track_id})."
     )
+    payment_status = "Not verified from video telemetry."
+    detected_event_type = "VIDEO_ANALYSIS"
+    detected_location = f"Camera feed ({filename})"
+    detected_zone = "Monitored camera view"
 
-    payment_status = "No payment or product scanning was registered at the checkout registers. The suspect moved directly toward the exit corridor."
-
-    # Generate Cohesive Video Summary
-    api_key = os.getenv("GEMINI_API_KEY")
+    # Generate Real Multimodal Video Summary from actual sampled frames
+    gemini_keys = _get_gemini_keys()
     video_summary = ""
-    if GEMINI_AVAILABLE and api_key:
+    if GEMINI_AVAILABLE and gemini_keys:
         try:
-            genai.configure(api_key=api_key)
-            model = genai.GenerativeModel("gemini-1.5-flash")
+            import base64
+            frame_parts: List[Any] = []
+            if video_path.exists():
+                cap2 = cv2.VideoCapture(str(video_path))
+                fps2 = cap2.get(cv2.CAP_PROP_FPS) or 25.0
+                tf2 = int(cap2.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+                if tf2 > 0:
+                    n_samples = min(10, tf2)
+                    step2 = max(1, tf2 // n_samples)
+                    for i in range(n_samples):
+                        fidx = i * step2
+                        cap2.set(cv2.CAP_PROP_POS_FRAMES, fidx)
+                        ok2, fr2 = cap2.read()
+                        if ok2 and fr2 is not None:
+                            fh, fw = fr2.shape[:2]
+                            if fw > 512:
+                                fr2 = cv2.resize(fr2, (512, max(1, int(fh * (512.0 / fw)))))
+                            ok_j, buf2 = cv2.imencode(".jpg", fr2, [cv2.IMWRITE_JPEG_QUALITY, 72])
+                            if ok_j:
+                                frame_parts.append(f"[Timestamp: {round(fidx / fps2, 1)}s]")
+                                frame_parts.append({"mime_type": "image/jpeg", "data": base64.b64encode(buf2.tobytes()).decode("ascii")})
+                cap2.release()
+
             prm = (
-                f"You are a Senior CCTV Security Video Analyst. Summarize this retail incident in 2-3 sentences based on telemetry:\n"
-                f"- Video: {filename} (Duration: {duration_sec}s)\n"
-                f"- Monitored Area: Aisle 4 - Electronics & Cosmetics\n"
-                f"- Total People Detected: {total_persons}\n"
-                f"- Suspect Track #{suspect_track_id} Appearance: {appearance}\n"
-                f"- Suspicious Action: Product Concealment from shelf into personal bag\n"
-                f"- Movement: Exiting without cashier payment.\n"
-                f"Write a professional, concise summary answering what happened and how many people are there."
+                f"You are a CCTV Video Intelligence Analyst. Analyze these frames from '{filename}' (Duration: {duration_sec}s, "
+                f"YOLO detected ~{total_persons} people, objects: {list(detected_objects) or 'none'}).\n"
+                "Return ONLY valid JSON with keys:\n"
+                '{"event_type": "<SHORT_UPPERCASE_EVENT>", "location": "<actual scene/setting visible>", '
+                '"appearance": "<actual clothing/appearance of main person or N/A>", '
+                '"current_zone": "<where the person is in the scene>", '
+                '"other_people": "<what other people are doing>", '
+                '"payment_status": "<if retail checkout visible, describe; else N/A>", '
+                '"video_summary": "<2-3 factual sentences describing ONLY what actually happens in this video>"}'
             )
-            res = model.generate_content(prm)
+            res = None
+            for gkey in gemini_keys:
+                try:
+                    genai.configure(api_key=gkey)
+                    model = genai.GenerativeModel("gemini-3.6-flash")
+                    res = model.generate_content(frame_parts + [prm])
+                    if res and res.text:
+                        break
+                except Exception as ke:
+                    print(f"[Gemini Video Summary Key Failover] {ke}")
             if res and res.text:
-                video_summary = res.text.strip().replace("*", "").replace("#", "").replace("&", "and")
+                raw_j = res.text.strip()
+                if raw_j.startswith("```"):
+                    raw_j = raw_j.strip("`").lstrip("json").strip()
+                parsed_j = json.loads(raw_j)
+                if isinstance(parsed_j, dict):
+                    detected_event_type = str(parsed_j.get("event_type") or detected_event_type)
+                    detected_location = str(parsed_j.get("location") or detected_location)
+                    appearance = str(parsed_j.get("appearance") or appearance)
+                    detected_zone = str(parsed_j.get("current_zone") or detected_zone)
+                    other_people = str(parsed_j.get("other_people") or other_people)
+                    payment_status = str(parsed_j.get("payment_status") or payment_status)
+                    video_summary = str(parsed_j.get("video_summary") or "").replace("*", "").replace("#", "")
         except Exception as e:
             print(f"[Gemini Video Summary Notice] {e}")
 
     if not video_summary:
         video_summary = (
-            f"CCTV video analysis of {filename} ({duration_sec}s): There are {total_persons} people detected in the store. "
-            f"Suspect Track #{suspect_track_id} wearing {appearance} was observed taking high-value cosmetics merchandise from the shelf "
-            f"and concealing it into a personal bag. The suspect then walked past the cash registers directly toward the exit corridor."
+            f"CCTV analysis of {filename} ({duration_sec}s): {total_persons} person(s) detected. "
+            f"Primary Track #{suspect_track_id} appearance: {appearance}. Objects: {', '.join(detected_objects) or 'none'}."
         )
 
     return {
@@ -218,10 +274,18 @@ def extract_video_summary_and_telemetry(
         "detected_objects": list(detected_objects),
         "other_people": other_people,
         "payment_status": payment_status,
-        "video_summary": video_summary
+        "event_type": detected_event_type,
+        "location": detected_location,
+        "current_zone": detected_zone,
+        "video_summary": video_summary,
     }
 
-def generate_gemini_agent_response(manager_message: str, incident: Dict[str, Any]) -> Dict[str, Any]:
+def generate_gemini_agent_response(
+    manager_message: str,
+    incident: Dict[str, Any],
+    history: Optional[List[Dict[str, str]]] = None,
+    fast_voice: bool = False,
+) -> Dict[str, Any]:
     """
     General AI CCTV Video Intelligence & Reasoning Engine.
     ALL informational queries go through Gemini with the full real-video context.
@@ -259,74 +323,103 @@ def generate_gemini_agent_response(manager_message: str, incident: Dict[str, Any
     reply = ""
 
     # ── ACTION COMMANDS: Handled locally, no Gemini needed ─────────────────────
+    # Use word-boundary / explicit-intent checks so normal phrases like
+    # "okay fine, what are they wearing?" or "thank you, tell me more" do NOT hang up!
+    clean_words = re.findall(r"\b\w+\b", msg_low)
     if any(k in msg_low for k in [
-        "security", "dispatch", "send guard", "guard", "intercept",
-        "check it", "send team", "pakdo", "send alpha", "arrest"
-    ]):
+        "dispatch security", "send security", "send guard", "send a guard",
+        "intercept", "send team", "pakdo", "send alpha", "call security",
+    ]) or (len(clean_words) <= 4 and any(w in clean_words for w in ("dispatch", "guard", "security"))):
         action_taken = "SECURITY_DISPATCHED"
         tool_called  = "notify_security"
-        reply = f"Understood. Security floor team Alpha has been dispatched to {zone} to intercept Track #{track_id}. They are on their way now."
+        reply = f"Got it, I'm sending floor security over to {zone} right now to check on them."
 
     elif any(k in msg_low for k in [
-        "false alarm", "dismiss", "ignore", "cancel", "fine",
-        "no action", "chhod do", "leave it", "it's fine"
+        "false alarm", "dismiss", "ignore it", "cancel alert",
+        "no action", "chhod do", "leave it",
     ]):
         action_taken = "FALSE_ALARM_DISMISSED"
         tool_called  = "dismiss_incident"
-        reply = "Understood. I have marked this detection as a false alarm and archived the event. No further action will be taken."
+        reply = "Okay, no problem at all. I'll mark this one as a false alarm and clear it out."
 
     elif any(k in msg_low for k in [
-        "bye", "goodbye", "end call", "hang up", "thank you",
-        "that's all", "nothing else", "cut call", "ok thanks"
-    ]):
+        "bye", "goodbye", "end call", "hang up", "that's all",
+        "nothing else", "cut call",
+    ]) or (len(clean_words) <= 3 and any(k in msg_low for k in ("thank you", "thanks", "ok thanks"))):
         action_taken = "CALL_ENDED"
         tool_called  = "terminate_call"
-        reply = "Thank you Store Manager. Standing by on retail vision surveillance. Goodbye."
+        reply = "Alright, sounds good. I'll keep watching the cameras — talk soon!"
 
     # ── ALL INFORMATIONAL QUERIES: Route through Gemini with real video context ──
     if not reply:
+        history_lines = []
+        for turn in (history or [])[-6:]:
+            role_lbl = "Manager" if turn.get("role") in ("user", "manager") else "Alex"
+            txt = (turn.get("content") or turn.get("text") or "").strip()
+            if txt:
+                history_lines.append(f"{role_lbl}: {txt}")
+        history_block = "\n".join(history_lines) if history_lines else "(Start of call)"
+
         system_prompt = (
-            "You are RetailVisionGuard, an autonomous AI CCTV Security Operator on a live phone call with the Store Manager.\n"
-            "Answer ONLY using the real video analysis data below. Do not invent or assume any detail not listed here.\n\n"
-            "=== REAL-TIME CCTV VIDEO INTELLIGENCE REPORT ===\n"
+            "You are Alex, a calm, helpful human retail security coordinator on a live voice call with the Store Manager.\n"
+            "Speak naturally like a real person on a phone call — use contractions (e.g. they're, it's, I'm), warm conversational phrasing, and direct answers.\n"
+            "Do NOT sound robotic, do NOT recite raw field labels like 'Track #17' or 'Confidence: 92%' unless specifically asked.\n"
+            "Answer ONLY using the real video facts below. Never invent details.\n\n"
+            "=== LIVE FOOTAGE CONTEXT ===\n"
             f"Video File     : {video_file}\n"
             f"Event Type     : {event}\n"
             f"Location       : {loc}\n"
             f"Detection Conf : {conf_str}\n"
-            f"Suspect Track  : Track #{track_id}\n"
-            f"Suspect Apparel: {appear_str}\n"
+            f"Suspect ID     : Track #{track_id}\n"
+            f"Appearance     : {appear_str}\n"
             f"Current Zone   : {zone}\n"
-            f"People in Video: {persons_str}\n"
+            f"People Count   : {persons_str}\n"
             f"Other People   : {other_people}\n"
-            f"Payment Record : {payment_status}\n"
-            f"Camera Info    : {camera_info}\n"
+            f"Payment Info   : {payment_status}\n"
             f"Video Summary  : {video_summary}\n"
-            f"Incident Desc  : {desc}\n"
-            "==========================================\n\n"
+            f"Details        : {desc}\n"
+            "============================\n\n"
+            f"Recent Call Conversation:\n{history_block}\n\n"
             "RULES:\n"
-            "- Reply in 1-2 short natural spoken sentences. No markdown, no bullets, no asterisks.\n"
-            "- Use exact numbers and details from the report. Never guess or round up.\n"
-            "- Speak as if on a phone call: direct, professional, concise.\n"
+            "- Reply in 1-2 short, natural spoken sentences (under 35 words). No markdown, no bullets, no asterisks.\n"
+            "- Sound like a real human teammate talking on the phone.\n"
         )
 
-        if GEMINI_AVAILABLE and api_key:
-            for model_name in ["gemini-1.5-flash", "gemini-2.0-flash"]:
-                try:
-                    genai.configure(api_key=api_key)
-                    model = genai.GenerativeModel(model_name)
-                    res = model.generate_content(
-                        f"{system_prompt}\nStore Manager asks: {manager_message}"
-                    )
-                    if res and res.text:
-                        reply = (
-                            res.text.strip()
-                            .replace("*", "").replace("#", "")
-                            .replace('"', "").replace("&", "and")
+        gemini_keys = _get_gemini_keys()
+        if GEMINI_AVAILABLE and gemini_keys:
+            model_order = (
+                ["gemini-3.6-flash", "gemini-3.5-flash-lite"]
+                if fast_voice
+                else ["gemini-3.6-flash", "gemini-3.8-flash", "gemini-3.5-flash-lite"]
+            )
+            for gkey in gemini_keys:
+                if reply:
+                    break
+                for model_name in model_order:
+                    try:
+                        genai.configure(api_key=gkey)
+                        model = genai.GenerativeModel(model_name)
+                        gen_cfg = (
+                            {"max_output_tokens": 512, "temperature": 0.4}
+                            if fast_voice
+                            else {"max_output_tokens": 512, "temperature": 0.5}
                         )
-                        tool_called = "gemini_video_intelligence"
-                        break
-                except Exception as e:
-                    print(f"[Gemini Agent Failover - {model_name}] {e}")
+                        req_opts = {"timeout": 7} if fast_voice else {"timeout": 20}
+                        res = model.generate_content(
+                            f"{system_prompt}\nStore Manager asks: {manager_message}",
+                            generation_config=gen_cfg,
+                            request_options=req_opts,
+                        )
+                        if res and res.text:
+                            reply = (
+                                res.text.strip()
+                                .replace("*", "").replace("#", "")
+                                .replace('"', "").replace("&", "and")
+                            )
+                            tool_called = "gemini_video_intelligence"
+                            break
+                    except Exception as e:
+                        print(f"[Gemini Agent Failover - {model_name}] {e}")
 
         # ── Offline keyword fallback — still uses real incident data only ──
         if not reply:
@@ -391,30 +484,56 @@ def dispatch_telecom_call(to_number: str, message: str, incident: Optional[Dict[
 
     twilio_sid = os.getenv("TWILIO_ACCOUNT_SID")
     twilio_token = os.getenv("TWILIO_AUTH_TOKEN")
-    twilio_from = os.getenv("TWILIO_PHONE_NUMBER")
+    twilio_from = os.getenv("TWILIO_PHONE_NUMBER") or os.getenv("TWILIO_FROM_NUMBER")
     webhook_base = os.getenv("PUBLIC_WEBHOOK_URL", "").rstrip("/")
+    twilio_error_msg: Optional[str] = None
 
     if twilio_sid and twilio_token and twilio_from:
         try:
             import urllib.request
             import urllib.parse
+            import urllib.error
             import base64
 
             inc = incident or {}
             track_id = inc.get("track_id", 17)
             clean_to = "+" + "".join(c for c in to_number if c.isdigit())
 
-            # Twilio Trial accounts disallow the 'Twiml' parameter and REQUIRE 'Url'.
-            # If webhook_base is present, point to our interactive TwiML webhook.
-            call_url = f"{webhook_base}/api/v1/agent/telephony/twiml?turn=initial&track_id={track_id}" if webhook_base else "https://demo.twilio.com/welcome/voice/"
+            # Verify PUBLIC_WEBHOOK_URL is actually reachable and serving this backend
+            # before handing it to Twilio (prevents dead loca.lt / ngrok tunnels from failing the call).
+            tunnel_live = False
+            if webhook_base:
+                try:
+                    health_req = urllib.request.Request(
+                        f"{webhook_base}/health",
+                        headers={"bypass-tunnel-reminder": "true"},
+                    )
+                    with urllib.request.urlopen(health_req, timeout=3) as hr:
+                        if hr.status == 200 and b"Ask My CCTV Engine" in hr.read():
+                            tunnel_live = True
+                except Exception as te:
+                    print(f"[Telephony] Tunnel '{webhook_base}' unreachable ({te}); falling back to inline TwiML.")
 
-            url = f"https://api.twilio.com/2010-04-01/Accounts/{twilio_sid}/Calls.json"
-            
-            data = urllib.parse.urlencode({
+            payload: Dict[str, str] = {
                 "To": clean_to,
                 "From": twilio_from,
-                "Url": call_url,
-            }).encode("utf-8")
+            }
+            if tunnel_live:
+                payload["Url"] = f"{webhook_base}/api/v1/agent/telephony/twiml?turn=initial&track_id={track_id}"
+            else:
+                safe_msg = (
+                    (message or "Security alert from RetailVisionGuard.")
+                    .replace("&", "and")
+                    .replace("<", "")
+                    .replace(">", "")
+                )
+                payload["Twiml"] = (
+                    f"<Response><Say voice=\"Polly.Kajal-Neural\" language=\"en-IN\">{safe_msg}</Say></Response>"
+                )
+
+            url = f"https://api.twilio.com/2010-04-01/Accounts/{twilio_sid}/Calls.json"
+
+            data = urllib.parse.urlencode(payload).encode("utf-8")
 
             req = urllib.request.Request(url, data=data, method="POST")
             auth_str = base64.b64encode(f"{twilio_sid}:{twilio_token}".encode("utf-8")).decode("utf-8")
@@ -429,8 +548,17 @@ def dispatch_telecom_call(to_number: str, message: str, incident: Optional[Dict[
                     "to": clean_to,
                     "message": f"Real cellular call dispatched via Twilio to Store Manager ({clean_to})."
                 }
+        except urllib.error.HTTPError as e:
+            err_body = ""
+            try:
+                err_body = e.read().decode("utf-8", errors="replace")
+            except Exception:
+                err_body = str(e)
+            print(f"[Telephony] Twilio HTTP {e.code}: {err_body}")
+            twilio_error_msg = err_body
         except Exception as e:
             print(f"[Telephony] Twilio dispatch notice: {e}")
+            twilio_error_msg = str(e)
 
     # 2. Check Exotel credentials (popular Indian telecom provider)
     exotel_sid = os.getenv("EXOTEL_SID")
@@ -471,8 +599,13 @@ def dispatch_telecom_call(to_number: str, message: str, incident: Optional[Dict[
         "provider": "BROWSER_WEBRTC_VOICE_GATEWAY",
         "status": "CONNECTED_TO_MANAGER_AUDIO",
         "to": to_number,
-        "telecom_ready": True,
-        "message": f"Calling Store Manager at {to_number}. Telecom gateway ready (Twilio / Exotel / WebRTC)."
+        "telecom_ready": twilio_error_msg is None,
+        "telephony_error": twilio_error_msg,
+        "message": (
+            f"Twilio cellular call unavailable ({twilio_error_msg}); connected via Browser Voice Gateway."
+            if twilio_error_msg
+            else f"Calling Store Manager at {to_number}. Telecom gateway ready (Twilio / Exotel / WebRTC)."
+        ),
     }
 
 @router.get("/incidents")
@@ -577,10 +710,10 @@ async def analyze_footage_for_theft(
 
     detected_event = {
         "id": incident_id,
-        "event_type": "PRODUCT_CONCEALMENT_THEFT" if is_video else "UNAUTHORIZED_ITEM_POCKETING",
+        "event_type": telemetry.get("event_type") or ("VIDEO_ANALYSIS" if is_video else "IMAGE_ANALYSIS"),
         "severity": "HIGH",
         "confidence": 0.92,
-        "location": "Aisle 4 - Electronics & Cosmetics",
+        "location": telemetry.get("location") or f"Camera feed ({filename})",
         "track_id": suspect_track_id,
         "timestamp": datetime.now(timezone.utc).strftime("%I:%M %p"),
         "description": video_summary,
@@ -589,7 +722,7 @@ async def analyze_footage_for_theft(
         "appearance": appearance,
         "other_people": other_people,
         "payment_status": payment_status,
-        "current_zone": "Near Checkout Area / Exit corridor",
+        "current_zone": telemetry.get("current_zone") or "Monitored camera view",
         "is_inside": True,
         "requires_manager_call": True,
         "video_url": file_url,
@@ -597,24 +730,72 @@ async def analyze_footage_for_theft(
         "status": "READY_FOR_CALL",
         "created_at": datetime.now(timezone.utc).isoformat(),
         "vision_telemetry": {
-            "motion_type": "RAPID_CONCEALMENT_GESTURE",
+            "motion_type": telemetry.get("event_type") or "TRACKED_ACTIVITY",
             "dwell_time_sec": duration_sec,
-            "bounding_box": [320, 180, 540, 680],
-            "gait_speed": "1.8 m/s (Accelerating toward exit)",
             "target_color": appearance,
             "total_persons_detected": total_persons,
-            "detected_objects": telemetry["detected_objects"]
-        }
+            "detected_objects": telemetry["detected_objects"],
+        },
     }
 
     INCIDENT_CACHE[incident_id] = detected_event
     INCIDENT_CACHE["CURRENT_ACTIVE"] = detected_event
+    VIDEO_TELEMETRY_CACHE[filename] = telemetry
+    if video_id:
+        VIDEO_TELEMETRY_CACHE[video_id] = telemetry
     return {"status": "success", "incident": detected_event}
 
+def _resolve_video_path_for_incident(inc: Dict[str, Any], db: Session) -> tuple[Optional[Path], str]:
+    """Find the local video file for an incident (from video_url, video_filename, or latest completed video)."""
+    vurl = str(inc.get("video_url") or "")
+    vname = str(inc.get("video_filename") or "")
+
+    # 1. Extract video_id from /api/v1/videos/{id}/stream
+    m = re.search(r"/api/v1/videos/([^/]+)/stream", vurl)
+    if m:
+        vid_id = m.group(1)
+        v_rec = db.query(VideoRecord).filter(VideoRecord.id == vid_id).first()
+        if v_rec:
+            p = Path(v_rec.filepath)
+            if p.is_file():
+                return p, v_rec.filename
+            alt = VIDEOS_DIR / "input" / p.name
+            if alt.is_file():
+                return alt, v_rec.filename
+
+    # 2. Match by filename in DB or videos/ folders
+    if vname:
+        v_rec = db.query(VideoRecord).filter(VideoRecord.filename == vname).order_by(VideoRecord.processed_at.desc()).first()
+        if v_rec:
+            p = Path(v_rec.filepath)
+            if p.is_file():
+                return p, v_rec.filename
+            alt = VIDEOS_DIR / "input" / p.name
+            if alt.is_file():
+                return alt, v_rec.filename
+        for folder in (VIDEOS_DIR / "input", AGENT_UPLOADS_DIR):
+            if folder.is_dir():
+                for f in folder.iterdir():
+                    if f.is_file() and vname.lower() in f.name.lower():
+                        return f, vname
+
+    # 3. Fallback to latest completed video on disk
+    latest = db.query(VideoRecord).filter(VideoRecord.status == "COMPLETED").order_by(VideoRecord.processed_at.desc()).first()
+    if latest:
+        p = Path(latest.filepath)
+        if p.is_file():
+            return p, latest.filename
+        alt = VIDEOS_DIR / "input" / p.name
+        if alt.is_file():
+            return alt, latest.filename
+    return None, vname or "cctv_footage.mp4"
+
+
 @router.post("/call/start")
-def start_manager_call(req: CallStartRequest):
+def start_manager_call(req: CallStartRequest, db: Session = Depends(get_db)):
     """
     Initiates outbound call to store manager mobile (+91 9545696585).
+    Automatically enriches incident context with real video analysis if not yet analyzed.
     """
     call_id = f"CALL-{uuid.uuid4().hex[:8].upper()}"
     raw_phone = req.manager_phone or DEFAULT_MANAGER_PHONE
@@ -626,28 +807,48 @@ def start_manager_call(req: CallStartRequest):
         or INCIDENT_CACHE.get("CURRENT_ACTIVE")
         or {
             "id": req.incident_id or "INC-DEMO",
-            "location": "Aisle 4 - Electronics & Cosmetics",
+            "location": "Monitored store area",
             "confidence": 0.92,
-            "event_type": "Product Concealment",
-            "description": "A customer was observed taking an item from the shelf and placing it inside a bag.",
-            "current_zone": "Near Checkout Area / Exit corridor",
-            "track_id": 17,
-            "total_persons": 3
+            "event_type": "SUSPICIOUS_ACTIVITY",
+            "track_id": 1,
         }
     )
     # Frontend-sent incident_context overrides cache so greeting uses real video data
     inc = {**base_inc, **(req.incident_context or {})}
 
+    # If this video hasn't been analyzed with Gemini yet, analyze it now so the phone call is 100% real!
+    if not inc.get("video_summary") or not inc.get("appearance"):
+        vpath, vname = _resolve_video_path_for_incident(inc, db)
+        cache_key = vname
+        telemetry = VIDEO_TELEMETRY_CACHE.get(cache_key)
+        if telemetry is None and vpath is not None:
+            telemetry = extract_video_summary_and_telemetry(vpath, vname, db=db)
+            VIDEO_TELEMETRY_CACHE[cache_key] = telemetry
+        if telemetry:
+            inc.setdefault("video_filename", vname)
+            inc["event_type"] = telemetry.get("event_type") or inc.get("event_type")
+            inc["location"] = telemetry.get("location") or inc.get("location")
+            inc["appearance"] = telemetry.get("appearance")
+            inc["total_persons"] = telemetry.get("total_persons")
+            inc["other_people"] = telemetry.get("other_people")
+            inc["payment_status"] = telemetry.get("payment_status")
+            inc["current_zone"] = telemetry.get("current_zone")
+            inc["video_summary"] = telemetry.get("video_summary")
+            inc["description"] = telemetry.get("video_summary")
+            inc["track_id"] = telemetry.get("suspect_track_id") or inc.get("track_id", 1)
+
     INCIDENT_CACHE["CURRENT_ACTIVE"] = inc
     if req.incident_id:
         INCIDENT_CACHE[req.incident_id] = inc
 
-    total_p = inc.get("total_persons", 3)
-    event_label = inc.get("event_type", "suspicious activity").replace("_", " ").title()
+    total_p = inc.get("total_persons")
+    event_label = inc.get("event_type", "suspicious activity").replace("_", " ").lower()
+    loc_label = inc.get("location", "the store")
+    people_note = f" There are {total_p} people visible in the footage." if total_p else ""
     greeting = (
-        f"Hello, this is Retail Vision Guard Security. "
-        f"I detected {event_label} in {inc.get('location', 'Aisle 4')} "
-        f"with {total_p} people currently in the store."
+        f"Hi there, this is Alex from RetailVision security. "
+        f"Just calling to give you a heads up — we spotted {event_label} in {loc_label}.{people_note} "
+        f"What would you like me to check?"
     )
 
     # Dispatch to telecom gateway with full incident context
@@ -680,7 +881,8 @@ def start_manager_call(req: CallStartRequest):
 async def telephony_twiml_webhook(
     request: Request,
     turn: Optional[str] = "initial",
-    track_id: Optional[str] = None
+    track_id: Optional[str] = None,
+    reprompt: int = 0,
 ):
     """
     Twilio Interactive Voice Webhook:
@@ -706,73 +908,90 @@ async def telephony_twiml_webhook(
         pass
 
     incoming_host = request.headers.get("x-forwarded-host") or request.headers.get("host")
-    incoming_proto = request.headers.get("x-forwarded-proto") or ("https" if incoming_host and ("loca.lt" in incoming_host or "ngrok" in incoming_host) else request.url.scheme)
+    is_tunnel = bool(incoming_host and ("loca.lt" in incoming_host or "ngrok" in incoming_host or "trycloudflare" in incoming_host))
+    incoming_proto = request.headers.get("x-forwarded-proto") or ("https" if is_tunnel else request.url.scheme)
     
-    if incoming_host and ("loca.lt" in incoming_host or "ngrok" in incoming_host or "trycloudflare" in incoming_host):
+    if is_tunnel:
         webhook_base = f"{incoming_proto}://{incoming_host}".rstrip("/")
     else:
         webhook_base = os.getenv("PUBLIC_WEBHOOK_URL", str(request.base_url)).rstrip("/")
 
-    twiml_action = f"{webhook_base}/api/v1/agent/telephony/twiml?turn=converse&amp;track_id={track_id or inc.get('track_id', 17)}"
+    tid = track_id or inc.get("track_id", 17)
+    twiml_action = f"{webhook_base}/api/v1/agent/telephony/twiml?turn=converse&amp;track_id={tid}"
+    twiml_reprompt = f"{webhook_base}/api/v1/agent/telephony/twiml?turn=converse&amp;track_id={tid}&amp;reprompt={reprompt + 1}"
 
     # 1. First turn: Deliver the initial CCTV detection speech alert INSIDE <Gather> with bargeIn
+    call_sid = str(form_data.get("CallSid") or "default-call")
+    voice_attr = 'voice="Polly.Joanna"'
+
     if turn == "initial" and not speech:
-        loc = inc.get("location", "Aisle 4").replace("&", "and")
-        event = inc.get("event_type", "Product Concealment").replace("_", " ")
-        conf = int(float(inc.get("confidence", 0.92)) * 100)
-        track = inc.get("track_id", track_id or 17)
-        total_p = inc.get("total_persons", 3)
+        loc = inc.get("location", "the store").replace("&", "and")
+        event = inc.get("event_type", "unusual activity").replace("_", " ").lower()
 
         initial_speech = (
-            f"Hello Store Manager. This is Retail Vision Guard AI Security. "
-            f"An incident of {event} was detected in {loc} involving Track {track}, with {total_p} people in the video. "
-            f"How can I assist you? You can ask how many people are there, what they are wearing, or request a summary."
+            f"Hi, this is Alex from RetailVision security. "
+            f"We spotted {event} at {loc}. "
+            f"What would you like to know, or should I send security?"
         )
         safe_speech = initial_speech.replace("&", "and").replace("<", "").replace(">", "").replace('"', "")
-        
+        TWILIO_CALL_HISTORY[call_sid] = [{"role": "assistant", "content": safe_speech}]
+
         twiml_xml = f"""<?xml version="1.0" encoding="UTF-8"?>
 <Response>
-    <Gather input="speech" action="{twiml_action}" method="POST" language="en-IN" timeout="8" speechTimeout="auto" bargeIn="true">
-        <Say language="en-IN">{safe_speech}</Say>
+    <Gather input="speech" action="{twiml_action}" method="POST" language="en-IN" speechModel="phone_call" enhanced="true" timeout="15" speechTimeout="1" bargeIn="true">
+        <Say {voice_attr}>{safe_speech}</Say>
     </Gather>
-    <Gather input="speech" action="{twiml_action}" method="POST" language="en-IN" timeout="8" speechTimeout="auto" bargeIn="true">
-        <Say language="en-IN">I am standing by. Please ask any question about the video or say dispatch security.</Say>
-    </Gather>
-    <Say language="en-IN">No instruction detected. Standing by on security alert. Goodbye.</Say>
+    <Redirect method="POST">{twiml_reprompt}</Redirect>
 </Response>"""
         return Response(content=twiml_xml, media_type="application/xml")
 
     # 2. Subsequent turns: Store Manager spoke
     if speech:
+        t_start = time.time()
         print(f"[Telephony Voice AI] Store Manager asked: {speech}")
-        ai_result = generate_gemini_agent_response(speech, inc)
+        hist = TWILIO_CALL_HISTORY.setdefault(call_sid, [])
+        ai_result = await asyncio.to_thread(
+            generate_gemini_agent_response, speech, inc, hist, True
+        )
         safe_reply = ai_result["reply"].replace("&", "and").replace("<", "").replace(">", "").replace('"', "")
+        print(f"[Telephony Voice AI] Reply ({time.time() - t_start:.2f}s): {safe_reply}")
+        hist.append({"role": "user", "content": speech})
+        hist.append({"role": "assistant", "content": safe_reply})
 
         if ai_result["action_taken"] in ["SECURITY_DISPATCHED", "FALSE_ALARM_DISMISSED", "CALL_ENDED"]:
             twiml_xml = f"""<?xml version="1.0" encoding="UTF-8"?>
 <Response>
-    <Say language="en-IN">{safe_reply} Goodbye.</Say>
+    <Say {voice_attr}>{safe_reply}</Say>
 </Response>"""
         else:
             twiml_xml = f"""<?xml version="1.0" encoding="UTF-8"?>
 <Response>
-    <Gather input="speech" action="{twiml_action}" method="POST" language="en-IN" timeout="8" speechTimeout="auto" bargeIn="true">
-        <Say language="en-IN">{safe_reply} Any further questions about the footage?</Say>
+    <Gather input="speech" action="{twiml_action}" method="POST" language="en-IN" speechModel="phone_call" enhanced="true" timeout="15" speechTimeout="1" bargeIn="true">
+        <Say {voice_attr}>{safe_reply}</Say>
     </Gather>
-    <Gather input="speech" action="{twiml_action}" method="POST" language="en-IN" timeout="8" speechTimeout="auto" bargeIn="true">
-        <Say language="en-IN">I am still here. Feel free to ask another question or say end call.</Say>
-    </Gather>
-    <Say language="en-IN">Call ended. Standing by. Goodbye.</Say>
+    <Redirect method="POST">{twiml_action}&amp;reprompt=1</Redirect>
 </Response>"""
         return Response(content=twiml_xml, media_type="application/xml")
 
-    # 3. Subsequent turns: Silence or speech not caught
+    # 3. Silence / missed speech: keep call alive up to 4 reprompts before closing
+    if reprompt >= 4:
+        twiml_xml = f"""<?xml version="1.0" encoding="UTF-8"?>
+<Response>
+    <Say {voice_attr}>I'll let you go for now, I'm still watching the cameras. Talk soon!</Say>
+</Response>"""
+        return Response(content=twiml_xml, media_type="application/xml")
+
+    prompt_line = (
+        "Hey, I'm still on the line — go ahead whenever you're ready."
+        if reprompt <= 1
+        else "Still here if you need anything, or just say bye to hang up."
+    )
     twiml_xml = f"""<?xml version="1.0" encoding="UTF-8"?>
 <Response>
-    <Gather input="speech" action="{twiml_action}" method="POST" language="en-IN" timeout="8" speechTimeout="auto" bargeIn="true">
-        <Say language="en-IN">I am still listening. You can ask how many people are there, what they are wearing, or say dispatch security.</Say>
+    <Gather input="speech" action="{twiml_action}" method="POST" language="en-IN" speechModel="phone_call" enhanced="true" timeout="15" speechTimeout="1" bargeIn="true">
+        <Say {voice_attr}>{prompt_line}</Say>
     </Gather>
-    <Say language="en-IN">Call ended. Standing by. Goodbye.</Say>
+    <Redirect method="POST">{twiml_reprompt}</Redirect>
 </Response>"""
     return Response(content=twiml_xml, media_type="application/xml")
 
@@ -813,8 +1032,8 @@ def converse_with_manager(req: ConverseRequest):
             "description": "A customer was observed taking an item from the shelf and placing it inside a bag."
         }
 
-    # Run AI agent with fully resolved, video-specific incident data
-    ai_result = generate_gemini_agent_response(req.message, inc)
+    # Run AI agent with fully resolved, video-specific incident data + conversation history
+    ai_result = generate_gemini_agent_response(req.message, inc, history=req.history)
     reply = ai_result["reply"]
     tool_called = ai_result["tool_called"]
     tool_result = ai_result["tool_result"]

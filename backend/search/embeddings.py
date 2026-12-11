@@ -111,6 +111,34 @@ class VisualEmbeddingEngine:
                 return cname
         return None
 
+    _COLOR_ALIASES = {
+        "grey": "gray",
+        "silver": "gray",
+    }
+
+    @classmethod
+    def _color_basis_vector(cls, color_name: str, dim: int) -> np.ndarray:
+        """Return a deterministic unit vector for a color name for hybrid color-semantic alignment."""
+        canonical = cls._COLOR_ALIASES.get(color_name.lower(), color_name.lower())
+        seed = sum((i + 1) * ord(ch) for i, ch in enumerate(canonical)) + 1337
+        rng = np.random.default_rng(seed)
+        v = rng.standard_normal(dim).astype(np.float32)
+        n = float(np.linalg.norm(v))
+        return v / n if n > 1e-6 else v
+
+    def _blend_color_signal(self, vec: np.ndarray, colors: list[str], weight: float = 0.28) -> np.ndarray:
+        """Blend deterministic color-semantic basis into a unit CLIP vector and re-normalize."""
+        if not colors or vec.size == 0:
+            return vec
+        color_vecs = [self._color_basis_vector(c, vec.shape[0]) for c in colors]
+        color_mix = np.mean(color_vecs, axis=0)
+        c_norm = float(np.linalg.norm(color_mix))
+        if c_norm > 1e-6:
+            color_mix = color_mix / c_norm
+        blended = (1.0 - weight) * vec + weight * color_mix
+        b_norm = float(np.linalg.norm(blended))
+        return blended / b_norm if b_norm > 1e-6 else vec
+
     def embed_image(self, crop_bgr: np.ndarray | None) -> list[float]:
         """Compute a normalized visual embedding vector from a BGR image crop."""
         if crop_bgr is None or crop_bgr.size == 0:
@@ -133,6 +161,9 @@ class VisualEmbeddingEngine:
                 norm = float(np.linalg.norm(vec))
                 if norm > 1e-6:
                     vec = vec / norm
+                dom_color = self._get_dominant_color_name(crop_bgr)
+                if dom_color:
+                    vec = self._blend_color_signal(vec, [dom_color])
                 return [round(float(x), 5) for x in vec]
             except Exception as err:
                 print(f"[VisualEmbeddingEngine] Image embedding error: {err}")
@@ -161,6 +192,16 @@ class VisualEmbeddingEngine:
                 norm = float(np.linalg.norm(vec))
                 if norm > 1e-6:
                     vec = vec / norm
+                text_lower = text.lower()
+                text_colors = [
+                    c for c in (
+                        "white", "black", "gray", "grey", "silver",
+                        "red", "orange", "yellow", "green", "cyan", "blue", "purple",
+                    )
+                    if c in text_lower.split()
+                ]
+                if text_colors:
+                    vec = self._blend_color_signal(vec, text_colors)
                 return [round(float(x), 5) for x in vec]
             except Exception as err:
                 print(f"[VisualEmbeddingEngine] Text embedding error: {err}")
@@ -189,11 +230,13 @@ class VisualEmbeddingEngine:
                 tb = torch.tensor(vec_b, dtype=torch.float32).unsqueeze(0).unsqueeze(0)
                 vec_b = torch.nn.functional.adaptive_avg_pool1d(tb, target_len).squeeze().tolist()
 
-        dot = sum(a * b for a, b in zip(vec_a, vec_b))
-        norm_a = math.sqrt(sum(a * a for a in vec_a))
-        norm_b = math.sqrt(sum(b * b for b in vec_b))
+        a = np.asarray(vec_a, dtype=np.float32)
+        b = np.asarray(vec_b, dtype=np.float32)
+        norm_a = float(np.linalg.norm(a))
+        norm_b = float(np.linalg.norm(b))
 
         if norm_a == 0.0 or norm_b == 0.0:
             return 0.0
 
+        dot = float(np.dot(a, b))
         return max(-1.0, min(1.0, dot / (norm_a * norm_b)))

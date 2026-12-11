@@ -398,10 +398,10 @@ def reprocess_video(
         # Force-reset stuck job
         video.status = "QUEUED"
         db.commit()
-    elif video.status not in ("FAILED", "QUEUED") and not video.status.startswith("FAILED"):
+    elif video.status not in ("FAILED", "QUEUED", "COMPLETED") and not video.status.startswith("FAILED"):
         raise HTTPException(
             status_code=400,
-            detail=f"Video is in status '{video.status}'. Only FAILED or PROCESSING videos can be reprocessed.",
+            detail=f"Video is in status '{video.status}'. Only FAILED, COMPLETED, or PROCESSING videos can be reprocessed.",
         )
 
     if not Path(video.filepath).is_file():
@@ -687,22 +687,6 @@ def get_video_details(video_id: str, db: Session = Depends(get_db)):
         "total_events": len(video.events),
         "events": events_list,
     }
-
-
-@router.post("/videos/{video_id}/reprocess")
-def reprocess_video(video_id: str, background_tasks: BackgroundTasks, db: Session = Depends(get_db)):
-    """Re-run the YOLO + Pose + Gemini attribute pipeline on an existing video."""
-    video = db.query(VideoRecord).filter(VideoRecord.id == video_id).first()
-    if not video:
-        raise HTTPException(status_code=404, detail="Video not found")
-    if not Path(video.filepath).is_file():
-        raise HTTPException(status_code=400, detail="Original video file no longer exists on disk")
-
-    video.status = "QUEUED"
-    db.commit()
-
-    background_tasks.add_task(run_video_pipeline, video_id)
-    return {"video_id": video_id, "status": "QUEUED", "message": "Video queued for reprocessing with active detectors."}
 
 
 @router.get("/stats")
